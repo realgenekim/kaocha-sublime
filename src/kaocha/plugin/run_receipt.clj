@@ -24,7 +24,7 @@
   (:import (java.lang ProcessHandle)
            (java.io IOException)
            (java.nio.file Files InvalidPathException OpenOption Path StandardCopyOption StandardOpenOption)
-           (java.nio.channels FileChannel)
+           (java.nio.channels FileChannel OverlappingFileLockException)
            (java.security MessageDigest)
            (java.time Instant)
            (java.util UUID Properties)))
@@ -63,6 +63,7 @@
 (declare begin!)
 
 (def ^:dynamic *run-state* nil)
+(def ^:dynamic ^:private *calling-run* nil)
 (def ^:dynamic *run-observer* nil)
 
 ;; INTENT: AGENT-LEASE-014
@@ -87,7 +88,8 @@
       (finally (release! state)))))
 
 (defn- guarded-run [f config]
-  (binding [*run-state* (atom (get-in config [:kaocha.watch/tracker ::pending-state]))]
+  (binding [*calling-run* (some-> *run-state* deref)
+            *run-state* (atom (get-in config [:kaocha.watch/tracker ::pending-state]))]
     (try (f config)
          (finally
            (try (cleanup! @*run-state*)
@@ -222,17 +224,31 @@
           :jvm-pid (.pid (ProcessHandle/current))
           :process-start (str (.get (.startInstant (.info (ProcessHandle/current)))))}))
 
+;; INTENT: LOOP-NESTED-PROBE-022
 (defn- reserve-lock! [dir]
-  (let [channel (FileChannel/open (.toPath (io/file dir "LOCK"))
-                                  (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
-    (try
-      (if-let [lock (.tryLock channel)]
-        (if (and (zero? (.getHoldCount image/run-lock)) (.tryLock image/run-lock))
+  (when-not (and (zero? (.getHoldCount image/run-lock)) (.tryLock image/run-lock))
+    (let [active @image/active
+          caller (or (some-> *run-state* deref) *calling-run*)
+          refusals (:nested-probe-refusals active)]
+      ;; A future inherits its originating run's binding, even after that run finishes.
+      (when (and refusals (= (:run-id active) (:run-id caller))
+                 (identical? refusals (:nested-probe-refusals caller)))
+        (swap! refusals inc))
+      (throw (ex-info "Another invocation owns this JVM"
+                      {:reason (if active :nested-probe :protocol-error)}))))
+  (try
+    (let [channel (FileChannel/open (.toPath (io/file dir "LOCK"))
+                                    (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
+      (try
+        (if-let [lock (try (.tryLock channel) (catch OverlappingFileLockException _ nil))]
           {:channel channel :lock lock :released? (atom false)}
-          (do (.release lock) (.close channel)
-              (throw (ex-info "Another invocation owns this JVM" {:reason :protocol-error}))))
-        (do (.close channel) (throw (ex-info "Another run owns this image" {:reason :protocol-error}))))
-      (catch Exception e (.close channel) (throw e)))))
+          (throw (ex-info "Another run owns this image" {:reason :protocol-error})))
+        (catch Throwable t
+          (.close channel)
+          (throw t))))
+    (catch Throwable t
+      (.unlock image/run-lock)
+      (throw t))))
 
 (defn- begin! [config]
   (let [started (str (Instant/now))
@@ -268,7 +284,8 @@
             snapshot (image/capture session)
             state (merge state session snapshot
                          {:dir (str dir) :mode (image/mode config) :heap (::heap config)
-                          :lease lease :attestation (atom {}) :configuration-valid? (atom true)})
+                          :lease lease :nested-probe-refusals (atom 0)
+                          :attestation (atom {}) :configuration-valid? (atom true)})
             state (assoc state :candidate (candidate/candidate-id state))
             state (agent/new-stream! state)]
         (reset! pending state)
@@ -548,6 +565,7 @@
         coverage (when (:events state) (coverage-data r))
         diagnostic (when (:events state) (agent/seal-diagnostics! state))
         identity (when (:events state) (image/finish-identity! state))
+        nested-probe-refusals (or (some-> (:nested-probe-refusals state) deref) 0)
         receipt (cond-> {:run-id run-id :started started :finished (str (Instant/now))
                          :wall-ms (/ (- (System/nanoTime) nano) 1e6)
                          :trigger trigger :auto-followup? auto-followup?
@@ -571,6 +589,7 @@
                          (if auto-followup? (parent-evidence followup-of)
                              {:parent nil :parent-sha256 nil}))
                   git-sha (assoc :git-sha git-sha)
+                  (pos? nested-probe-refusals) (assoc :nested-probe-refusals nested-probe-refusals)
                   ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
                   (seq (outside-scope-load-errors r))
                   (assoc :outside-scope-load-errors (outside-scope-load-errors r))

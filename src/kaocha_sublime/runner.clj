@@ -699,6 +699,12 @@
                                   :reload-targets (mapv str targets)
                                   :slowest (slowest (or timed []) slowest-n)
                                   :error (some-> ^Throwable (:error result) .getMessage))
+                     ;; INTENT: LOOP-NESTED-PROBE-022
+                     (:nested-probe-refusals receipt)
+                     (assoc :nested-probe-refusals (:nested-probe-refusals receipt)
+                            :status "unknown" :stage "nested-probe" :exit 2
+                            :error (str "these tests start their own Kaocha run; only the cold gate gives a verdict: "
+                                        "clojure -J-Xms64m -J-Xmx512m -M:test"))
                      ;; INTENT: AGENT-OUTSIDE-SCOPE-LOAD-023
                      (outside-scope-load-errors receipt)
                      (assoc :outside-scope-load-errors (outside-scope-load-errors receipt))
