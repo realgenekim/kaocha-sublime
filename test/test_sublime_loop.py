@@ -583,20 +583,22 @@ class BootFailedTest(Workspace):
 
 
 class BootBudgetTest(Workspace):
-    def boot_with_load(self, per_core, *, publish_at=None, publish_on_sample=False,
-                       log_text='', args=()):
+    def boot_with_load(self, per_core, *, publish_at=None, publish_generation=None,
+                       exit_at=None, waits=None, signals=None, log_text='', args=()):
         loop = cli.Loop(self.root, ':test', {})
         now = 0.0
-        process = mock.Mock(pid=123)
-        process.poll.return_value = None
+        process = mock.Mock(pid=123, returncode=7)
+        process.wait.side_effect = waits
         generation = None
 
-        def publish():
-            self.write_session(record(self.root, process.pid, generation=generation))
+        def poll():
+            if publish_at is not None and now >= publish_at:
+                self.write_session(record(self.root, process.pid, generation=publish_generation or generation))
+            if exit_at is not None and now >= exit_at:
+                return process.returncode
+            return None
 
         def load():
-            if publish_on_sample and now >= publish_at:
-                publish()
             sample = per_core(now) if callable(per_core) else per_core
             return {'load_1m': sample * 8, 'cpus': 8, 'per_core': sample}
 
@@ -605,8 +607,6 @@ class BootBudgetTest(Workspace):
             now += seconds
             if now > 500:
                 raise AssertionError('boot did not stop at its capped deadline')
-            if publish_at is not None and now >= publish_at and not publish_on_sample:
-                publish()
 
         def spawn(command, **kwargs):
             nonlocal generation
@@ -617,16 +617,15 @@ class BootBudgetTest(Workspace):
 
         loop.clock = lambda: now
         loop.sleep = sleep
-        with mock.patch.object(cli.time, 'monotonic', side_effect=loop.clock), \
-                mock.patch.object(cli.time, 'sleep', side_effect=sleep), \
-                mock.patch.object(loop, 'load', side_effect=load), \
+        process.poll.side_effect = poll
+        with mock.patch.object(loop, 'load', side_effect=load), \
                 mock.patch.object(cli, 'Loop', return_value=loop), \
                 mock.patch.object(cli, 'runner_command'), \
                 mock.patch.object(cli, 'runner_version', return_value={'commit': 'fake'}), \
                 mock.patch.object(cli.subprocess, 'Popen', side_effect=spawn), \
                 mock.patch.object(cli.shutil, 'which', return_value='/fake/client'), \
                 mock.patch.object(loop, 'attest'), \
-                mock.patch.object(cli.os, 'killpg') as killpg, \
+                mock.patch.object(cli.os, 'killpg', side_effect=signals) as killpg, \
                 mock.patch.object(cli.os, 'kill') as kill:
             receipt, code = self.invoke(*args, 'up')
         kill.assert_not_called()
@@ -656,16 +655,58 @@ class BootBudgetTest(Workspace):
                           'load_1m_end': 24.0}, receipt['boot_budget'])
         self.assertEqual(len(log.encode()), receipt['boot_log_bytes'])
         self.assertEqual('waiting for JVM', receipt['boot_log_last_line'])
+        self.assertEqual(str(self.run_dir / 'boot.log'), receipt['boot_log'])
         self.assertEqual('startup exceeded 360 seconds (per-core load 3 at start, 3 at end); see boot.log',
                          receipt['error'])
         self.assertEqual(receipt, json.loads((self.run_dir / 'last-result.json').read_text()))
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
     def test_a_session_published_at_the_deadline_is_not_killed(self):
-        receipt, code, now, killpg = self.boot_with_load(0, publish_at=90, publish_on_sample=True)
+        receipt, code, now, killpg = self.boot_with_load(0, publish_at=90)
         self.assertEqual(('ready', 0), (receipt['status'], code))
         self.assertAlmostEqual(90, now)
         killpg.assert_not_called()
+
+    # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    def test_a_different_generation_at_the_deadline_is_reported(self):
+        receipt, code, _, killpg = self.boot_with_load(0, publish_at=90, publish_generation=GEN)
+        self.assertEqual(('unknown', 2), (receipt['status'], code))
+        self.assertEqual('unexpected generation during startup', receipt['error'])
+        killpg.assert_not_called()
+        self.assertEqual(GEN, json.loads((self.run_dir / 'session.json').read_text())['generation'])
+
+    # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    def test_an_exit_at_the_deadline_is_a_definite_failure(self):
+        receipt, code, now, killpg = self.boot_with_load(0, exit_at=90)
+        self.assertEqual(('failed', 1), (receipt['status'], code))
+        self.assertEqual(('boot', 'exited', 7), (receipt['stage'], receipt['cause'], receipt['boot_exit']))
+        self.assertAlmostEqual(90, now)
+        killpg.assert_not_called()
+
+    # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    def test_a_boot_timeout_escalates_and_reports_uncertain_cleanup(self):
+        expired = subprocess.TimeoutExpired('fake-clojure', 10)
+        for second_wait in (-9, expired):
+            with self.subTest(second_wait=second_wait):
+                receipt, code, _, killpg = self.boot_with_load(0, waits=[expired, second_wait])
+                self.assertEqual([mock.call(123, cli.signal.SIGTERM), mock.call(123, cli.signal.SIGKILL)],
+                                 killpg.call_args_list)
+                self.assertEqual(('unknown', 2, 'timeout'), (receipt['status'], code, receipt['cause']))
+                may_be_running = second_wait is expired
+                self.assertEqual(may_be_running, receipt.get('boot_group_may_be_running', False))
+                self.assertEqual(may_be_running, 'owned process group may still be running' in receipt['error'])
+
+    # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    def test_a_boot_timeout_survives_a_disappearing_group(self):
+        expired = subprocess.TimeoutExpired('fake-clojure', 10)
+        for waits, signals in (
+            ([0], [ProcessLookupError]),
+            ([expired, 0], [None, ProcessLookupError]),
+        ):
+            with self.subTest(waits=waits):
+                receipt, code, _, killpg = self.boot_with_load(0, waits=waits, signals=signals)
+                self.assertEqual(('unknown', 2, 'timeout'), (receipt['status'], code, receipt['cause']))
+                self.assertEqual(len(signals), killpg.call_count)
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
     def test_rising_load_extends_boot_and_falling_load_keeps_that_budget(self):
@@ -682,22 +723,28 @@ class BootBudgetTest(Workspace):
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
     def test_the_lock_wait_outlasts_a_long_boot(self):
         now = 0
+        release_at = 479
 
         def flock(*args):
-            if now < 450:
+            if now < release_at:
                 raise BlockingIOError
 
         def sleep(seconds):
             nonlocal now
             now += 1
+            if now > 600:
+                raise AssertionError('the lock wait never timed out')
 
         with mock.patch.object(cli.fcntl, 'flock', side_effect=flock), \
                 mock.patch.object(cli.time, 'monotonic', side_effect=lambda: now), \
                 mock.patch.object(cli.time, 'sleep', side_effect=sleep), \
                 mock.patch.object(cli.Loop, 'command', return_value={'status': 'stopped'}):
             receipt, code = self.invoke('down')
-        self.assertEqual(('stopped', 0, 450), (receipt['status'], code, receipt['queue_s']))
-        self.assertGreaterEqual(cli.LOCK_WAIT_S, cli.BOOT_MAX_S + 30)
+            self.assertEqual(('stopped', 0, 479), (receipt['status'], code, receipt['queue_s']))
+            now, release_at = 0, 600
+            with self.assertRaisesRegex(RuntimeError, 'runner busy for 480 seconds; existing owner retains the lock'):
+                self.invoke('down')
+            self.assertIn(now, (480, 481))
 
 
 class DirtyCodeTest(unittest.TestCase):

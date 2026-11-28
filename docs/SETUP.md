@@ -407,7 +407,7 @@ Every command prints one `dev-loop.v1` JSON receipt and also writes it to
 | `stopped` | `down` worked, or a stale session record was archived. | — |
 | `unverified` | The JVM process is alive and owns its port, but no nREPL answer arrived in time (machine under load). Not ready, not gone. | Retry later. `evidence` has the pid, port, attempts and load. To replace it: `down`, then `up`. |
 | `failed` | `stage: boot`: the launcher exited before the JVM started (`cause`: `classpath`, `killed` or `exited`). Certain, not a guess. | Read `error_detail` (also on stderr) and `error_context`; the whole log is `boot_log`. Fix the cause; do not retry blindly. |
-| `unknown` | Lock timeout, an unexpected loop error, or a boot that exceeded its load-scaled allowance (`stage: boot`, `cause: timeout`). | Read `error`. For a boot timeout, the receipt includes the allowance and load in `boot_budget`, plus `boot_log_bytes` and `boot_log_last_line`. |
+| `unknown` | Lock timeout, an unexpected loop error, or a boot that exceeded its load-scaled allowance (`stage: boot`, `cause: timeout`). | Read `error`. For a boot timeout, the receipt includes the allowance and load in `boot_budget`, plus `boot_log`, `boot_log_bytes` and `boot_log_last_line`. |
 
 Useful fields in a check receipt: `counts` (tests, assertions, pass, fail, error,
 skipped-by-focus), `failures` and `failures-omitted` (see section 7), `wall_s` (time for
@@ -485,7 +485,8 @@ most 3 attempts.
   1-minute load per CPU core, up to 450 seconds. The runner samples at spawn and about
   every five seconds during boot. An unavailable sample counts as one per core.
   Read `boot_budget` for the seconds allowed and the load at the start and end.
-  Use the byte count and last line to see where `<root>/.dev-loop/boot.log` stopped.
+  Use the byte count and last line to see how far startup got in `boot_log`.
+  If `boot_group_may_be_running` is true, the launcher did not exit during cleanup.
   `check --timeout` controls the check's wait for a run receipt.
 - **`install clj-nrepl-eval`** — see Prerequisites.
 - **A test passes in the full suite but fails in a focused check** (or the reverse) —

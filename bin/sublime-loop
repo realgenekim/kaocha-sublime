@@ -835,10 +835,12 @@ class BootFailed(RuntimeError):
 class BootTimeout(RuntimeError):
     """The launcher ran past its startup budget without publishing a session."""
 
-    def __init__(self, log_path, seconds, start_load, end_load):
+    def __init__(self, log_path, seconds, start_load, end_load, group_may_be_running):
         start, end = start_load['per_core'], end_load['per_core']
         self.budget = {'seconds': seconds, 'per_core_start': start, 'per_core_end': end,
                        'load_1m_end': end_load['load_1m']}
+        self.log_path = str(log_path)
+        self.group_may_be_running = group_may_be_running
         self.log_bytes, self.log_last_line = None, ''
         with suppress(OSError):
             with log_path.open('rb') as log:
@@ -850,8 +852,9 @@ class BootTimeout(RuntimeError):
                     self.log_last_line = lines[-1].strip()[:BOOT_DETAIL_LIMIT]
         start_text = 'unknown' if start is None else format(start, 'g')
         end_text = 'unknown' if end is None else format(end, 'g')
+        cleanup = ' (owned process group may still be running)' if group_may_be_running else ''
         super().__init__(f'startup exceeded {seconds:g} seconds (per-core load {start_text} '
-                         f'at start, {end_text} at end); see boot.log')
+                         f'at start, {end_text} at end); see boot.log{cleanup}')
 
 
 class Unverified(RuntimeError):
@@ -1077,8 +1080,6 @@ class Loop:
             if self.session_path.exists():
                 session = json.loads(self.session_path.read_text())
                 if session['generation'] != generation:
-                    if remaining <= 0:
-                        break
                     raise RuntimeError('unexpected generation during startup')
                 # Record what this JVM was started with first: if the attest below goes
                 # unanswered under load, the record still describes it for the next probe.
@@ -1092,16 +1093,18 @@ class Loop:
                 self.taint.unlink(missing_ok=True)
                 self.attest(session, spawned=True)
                 return session, stale
-            if remaining <= 0:
-                break
-            if process.poll() is not None:
-                # The session can be published between the check above and this exit:
-                # look once more before calling the boot failed.
+            exit_code = process.poll()
+            if exit_code is not None or remaining <= 0:
+                # A session may have appeared during the process check. Look once more
+                # before reporting a failure or stopping the group.
                 if self.session_path.exists():
                     continue
-                raise BootFailed(log_path, process.returncode)
+                if exit_code is not None:
+                    raise BootFailed(log_path, exit_code)
+                break
             self.sleep(min(.1, remaining))
         # This process group was created and is owned by this exact invocation.
+        group_may_be_running = False
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGTERM)
         try:
@@ -1109,9 +1112,11 @@ class Loop:
         except subprocess.TimeoutExpired:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired):
+            try:
                 process.wait(timeout=10)
-        raise BootTimeout(log_path, seconds, start_load, end_load)
+            except subprocess.TimeoutExpired:
+                group_may_be_running = True
+        raise BootTimeout(log_path, seconds, start_load, end_load, group_may_be_running)
 
     def command(self, command, names, options=None):
         if command == 'up':
@@ -1347,8 +1352,10 @@ def main(argv=None):
                        'boot_log': exc.log_path}
         except BootTimeout as exc:
             receipt = {'status': 'unknown', 'stage': 'boot', 'cause': 'timeout', 'error': str(exc),
-                       'boot_budget': exc.budget, 'boot_log_bytes': exc.log_bytes,
+                       'boot_budget': exc.budget, 'boot_log': exc.log_path, 'boot_log_bytes': exc.log_bytes,
                        'boot_log_last_line': exc.log_last_line}
+            if exc.group_may_be_running:
+                receipt['boot_group_may_be_running'] = True
         except Exception as exc:
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:
