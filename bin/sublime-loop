@@ -376,7 +376,7 @@ def render_failures(receipt):
             receipt.get('status', '').upper(), counts.get('tests'), counts.get('fail'), counts.get('error')))
     # INTENT: LOOP-NESTED-PROBE-022
     if receipt.get('stage') == 'nested-probe' and receipt.get('error'):
-        out.append(receipt['error'])
+        out.append(one_line(receipt['error'], 600))
     elif receipt.get('error') and not failures:
         stage = ' at stage ' + receipt['stage'] if receipt.get('stage') else ''
         out.append('test-focus: %s%s: %s' % (receipt.get('status', '').upper(), stage,
@@ -1255,10 +1255,11 @@ class Loop:
             outcomes.append(timings)
         tally = repeat_tally(outcomes)
         statuses = [r['status'] for r in runs]
-        complete = len(outcomes) == n
-        verdict = repeat_verdict(tally, statuses) if complete else 'incomplete'
         last = receipts[-1]
-        if terminal and last.get('status') == 'unknown' and last.get('stage') == 'nested-probe':
+        nested_probe = terminal and last.get('status') == 'unknown' and last.get('stage') == 'nested-probe'
+        complete = not nested_probe and len(outcomes) == n
+        verdict = repeat_verdict(tally, statuses) if complete else 'incomplete'
+        if nested_probe:
             base = last
         else:
             base = next((r for r in receipts if r.get('status') != 'pass'), last)

@@ -1267,11 +1267,12 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
     def invoke_check(self, answer, *args, loads=({'load_1m': 2.4, 'cpus': 8, 'per_core': 0.3},
                                                  {'load_1m': 2.6, 'cpus': 8, 'per_core': 0.33})):
         loads = list(loads)
+        answers = iter(answer if isinstance(answer, list) else [answer])
         err = io.StringIO()
         out = io.StringIO()
         with mock.patch.object(cli, 'load_per_core', lambda: loads.pop(0)), \
                 mock.patch.object(cli.Loop, 'load_session', lambda loop: (self.session, None)), \
-                mock.patch.object(cli.Loop, 'evaluate', lambda loop, s, e, budget=None: self.sent.append(e) or dict(answer)), \
+                mock.patch.object(cli.Loop, 'evaluate', lambda loop, s, e, budget=None: self.sent.append(e) or dict(next(answers))), \
                 redirect_stdout(out), redirect_stderr(err):
             code = cli.main(['--root', str(self.root), *args])
         return json.loads(out.getvalue().strip().splitlines()[-1]), code, err.getvalue()
@@ -1301,6 +1302,15 @@ class ReceiptLoadSlowestTest(ScriptedCheckTest):
                 following, code, _ = self.invoke_check(run_receipt('pass', timing('a.core-test/example')),
                                                        'check', 'a.core-test')
                 self.assertEqual(('pass', 0), (following['status'], code))
+
+    # INTENT-TEST: LOOP-NESTED-PROBE-022
+    def test_nested_probe_in_the_final_repeat_iteration_exits_unknown(self):
+        passed = run_receipt('pass', timing('a.core-test/example'))
+        refused = dict(passed, status='unknown', stage='nested-probe', exit=2, **{'nested-probe-refusals': 1})
+        receipt, code, _ = self.invoke_check([passed, refused], '--repeat', '2', 'check', 'a.core-test')
+        self.assertEqual(('unknown', 'nested-probe', 2), (receipt['status'], receipt['stage'], code))
+        self.assertEqual(('incomplete', 2), (receipt['repeat']['verdict'], receipt['repeat']['runs']))
+        self.assertEqual(1, receipt['nested-probe-refusals'])
 
     # INTENT-TEST: LOOP-RECEIPT-LOAD-SLOWEST-006
     def test_a_check_receipt_records_load_at_start_and_end_and_the_slowest_tests(self):

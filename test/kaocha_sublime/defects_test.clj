@@ -1,6 +1,7 @@
 (ns kaocha-sublime.defects-test
   (:refer-clojure :exclude [run!])
-  (:import (java.lang ProcessHandle))
+  (:import (java.lang ProcessHandle)
+           (java.util.concurrent TimeUnit))
   (:require [clojure.java.io :as io]
             [clojure.data.json :as json]
             [clojure.java.shell :as shell]
@@ -59,17 +60,17 @@
           (is (some #(and (= "STATUS" (first %)) (= "refused" (get-in % [1 :state]))) events))
           (is (not (.isLocked image/run-lock)))
           (is (map? (run! cfg)) "The next probe in the same image must run"))
-        (finally (emergency-cleanup! dir))))))
+        (finally (emergency-cleanup! (::receipt/dir cfg)))))))
 
 ;; INTENT-TEST: AGENT-LEASE-014
 (deftest dead-owner-reservation-is-reclaimed
-  (let [dir (temp-dir) tmp (io/file dir "dead.edn.tmp")
+  (let [dir (temp-dir) cfg (config dir) tmp (io/file dir "dead.edn.tmp")
         dead {:run-id "dead" :started "2000-01-01T00:00:00Z"
               :jvm-pid (.pid (ProcessHandle/current)) :process-start "2000-01-01T00:00:00Z"}]
     ;; Recycled PID: existence alone is not a live-owner proof.
     (candidate/atomic-edn! tmp dead)
     (try
-      (let [r (run! (config dir))
+      (let [r (run! cfg)
             path (:kaocha.plugin.run-receipt/path r)
             events (when path (records (:events (candidate/read-edn path))))]
         (is (map? r))
@@ -77,7 +78,7 @@
         (is (= "dead" (:run-id (candidate/read-edn (io/file dir "INTERRUPTED")))))
         (is (some #(and (= "STATUS" (first %)) (= "killed" (get-in % [1 :state]))
                        (= "process-dead" (get-in % [1 :reason])) (= "dead" (get-in % [1 :id]))) events)))
-      (finally (emergency-cleanup! dir)))))
+      (finally (emergency-cleanup! (::receipt/dir cfg))))))
 
 ;; INTENT-TEST: AGENT-LEASE-014
 (deftest reservation-and-publication-failures-release-lease
@@ -91,9 +92,9 @@
         (is (not-any? #(= "RUN-DONE" (first %))
                       (mapcat records (filter #(.endsWith (.getName %) ".events") (file-seq (io/file dir))))))
         (is (map? @(future (try (run! cfg)
-                                (finally (emergency-cleanup! dir)))))
+                                (finally (emergency-cleanup! (::receipt/dir cfg))))))
             "A different nREPL thread can acquire the next lease")
-        (finally (emergency-cleanup! dir))))))
+        (finally (emergency-cleanup! (::receipt/dir cfg)))))))
 
 ;; INTENT-TEST: AGENT-LEASE-014
 (deftest failure-before-stream-does-not-leave-an-empty-reservation
@@ -237,22 +238,15 @@
 (deftest warm-check-projects-nested-probe-refusals
   (let [outer (outer-fixture) inner (inner-fixture)
         run probe/run
-        retained-lease? (atom false)
         refusal (atom nil)
         result (atom nil)]
     (with-out-str
       (binding [clojure.test/*test-out* *out* clojure.test/*report-counters* nil
-                *outer-fixture-body* #(let [active @image/active]
-                                        (emergency-cleanup! (::receipt/dir inner))
-                                        (reset! retained-lease?
-                                                (and (some? active) (identical? active @image/active)
-                                                     (.isHeldByCurrentThread image/run-lock)))
-                                        (reset! refusal (run! (assoc inner ::receipt/agent? true)))
-                                        false)]
+                *outer-fixture-body* #(do (reset! refusal (run! (assoc inner ::receipt/agent? true)))
+                                          false)]
         (with-redefs [probe/run (fn [targets opts] (run targets (merge opts outer)))]
           (reset! result (runner/check! ["outer-probe-test"] {:reload false})))))
     (let [r @result]
-      (is @retained-lease? "The test cleanup leaves the outer image and lease intact")
       (is (= :nested-probe (:reason (ex-data @refusal))))
       (is (= "unknown" (:status r)))
       (is (= "nested-probe" (:stage r)))
@@ -263,14 +257,60 @@
 
 ;; INTENT-TEST: LOOP-NESTED-PROBE-022
 (deftest contention-without-an-active-image-is-a-protocol-error
-  (let [cfg (inner-fixture)]
-    (.lock image/run-lock)
+  (let [cfg (inner-fixture)
+        acquired? (.tryLock image/run-lock 5 TimeUnit/SECONDS)]
+    (is acquired? "The test can acquire the JVM lock")
+    (when acquired?
+      (try
+        (is (nil? @image/active))
+        (let [refusal (probe-run '[inner-probe-test] cfg)]
+          (is (= :protocol-error (:reason (ex-data (:error refusal)))))
+          (is (= 2 (:exit refusal))))
+        (finally (.unlock image/run-lock))))))
+
+;; INTENT-TEST: LOOP-NESTED-PROBE-022
+(deftest emergency-cleanup-releases-only-the-matching-lease
+  (let [dir (temp-dir)
+        other-dir (temp-dir)
+        {:keys [lock channel] :as lease} (#'receipt/reserve-lock! dir)
+        state {:dir (candidate/canonical dir) :lease lease}]
+    (reset! image/active state)
     (try
+      (emergency-cleanup! other-dir)
+      (is (identical? state @image/active))
+      (is (.isHeldByCurrentThread image/run-lock))
+      (is (.isValid lock))
+      (is (.isOpen channel))
+      (emergency-cleanup! dir)
       (is (nil? @image/active))
-      (let [refusal (probe-run '[inner-probe-test] cfg)]
-        (is (= :protocol-error (:reason (ex-data (:error refusal)))))
-        (is (= 2 (:exit refusal))))
-      (finally (.unlock image/run-lock)))))
+      (is (not (.isHeldByCurrentThread image/run-lock)))
+      (is (not (.isValid lock)))
+      (is (not (.isOpen channel)))
+      (finally (emergency-cleanup! dir)))))
+
+;; INTENT-TEST: LOOP-NESTED-PROBE-022
+(deftest nested-refusal-during-finalization-is-counted
+  (let [outer (outer-fixture) inner (inner-fixture)
+        finish-identity! image/finish-identity!
+        finishing (promise)
+        pending (atom nil)
+        refusal (atom nil)]
+    (try
+      (let [result (with-redefs [image/finish-identity!
+                                 (fn [state]
+                                   (let [identity (finish-identity! state)]
+                                     (deliver finishing true)
+                                     (reset! refusal (deref @pending 5000 :timeout))
+                                     identity))]
+                     (binding [*outer-fixture-body*
+                               #(do (reset! pending (future @finishing (probe/run '[inner-probe-test] inner)))
+                                    true)]
+                       (probe-run '[outer-probe-test] outer)))]
+        (is (= :nested-probe (:reason @refusal)))
+        (is (= 1 (:nested-probe-refusals (candidate/read-edn (:path result))))))
+      (finally
+        (deliver finishing true)
+        (when-let [f @pending] (future-cancel f))))))
 
 ;; INTENT-TEST: LOOP-NESTED-PROBE-022
 (deftest a-late-probe-does-not-count-against-a-different-run

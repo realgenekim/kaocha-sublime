@@ -66,16 +66,21 @@
 (def ^:dynamic ^:private *calling-run* nil)
 (def ^:dynamic *run-observer* nil)
 
+(defn- same-run? [active state]
+  (and (:lease active)
+       (= (:run-id active) (:run-id state))
+       (identical? (:lease active) (:lease state))))
+
 ;; INTENT: AGENT-LEASE-014
 (defn- release! [state]
   (when-let [{:keys [lock channel released?]} (:lease state)]
     (when (compare-and-set! released? false true)
+      (swap! image/active #(when-not (same-run? % state) %))
       (try
         (when (.isValid ^java.nio.channels.FileLock lock) (.release ^java.nio.channels.FileLock lock))
         (finally
           (try (.close ^FileChannel channel)
-               (finally (.unlock image/run-lock)))))))
-  (when (= (:run-id state) (:run-id @image/active)) (reset! image/active nil)))
+               (finally (.unlock image/run-lock))))))))
 
 (defn- cleanup! [state]
   (when state
@@ -227,13 +232,13 @@
 ;; INTENT: LOOP-NESTED-PROBE-022
 (defn- reserve-lock! [dir]
   (when-not (and (zero? (.getHoldCount image/run-lock)) (.tryLock image/run-lock))
-    (let [active @image/active
-          caller (or (some-> *run-state* deref) *calling-run*)
-          refusals (:nested-probe-refusals active)]
-      ;; A future inherits its originating run's binding, even after that run finishes.
-      (when (and refusals (= (:run-id active) (:run-id caller))
-                 (identical? refusals (:nested-probe-refusals caller)))
-        (swap! refusals inc))
+    (let [caller (or (some-> *run-state* deref) *calling-run*)
+          ;; A future retains its originating run's binding after that run finishes.
+          [active _] (swap-vals! image/active
+                                 (fn [state]
+                                   (if (same-run? state caller)
+                                     (update state :nested-probe-refusals (fnil inc 0))
+                                     state)))]
       (throw (ex-info "Another invocation owns this JVM"
                       {:reason (if active :nested-probe :protocol-error)}))))
   (try
@@ -287,8 +292,7 @@
             snapshot (image/capture session)
             state (merge state session snapshot
                          {:dir (str dir) :mode (image/mode config) :heap (::heap config)
-                          :lease lease :nested-probe-refusals (atom 0)
-                          :attestation (atom {}) :configuration-valid? (atom true)})
+                          :lease lease :attestation (atom {}) :configuration-valid? (atom true)})
             state (assoc state :candidate (candidate/candidate-id state))
             state (agent/new-stream! state)]
         (reset! pending state)
@@ -568,7 +572,10 @@
         coverage (when (:events state) (coverage-data r))
         diagnostic (when (:events state) (agent/seal-diagnostics! state))
         identity (when (:events state) (image/finish-identity! state))
-        nested-probe-refusals (or (some-> (:nested-probe-refusals state) deref) 0)
+        ;; Remove the active image and take the count in one step. Refusals
+        ;; race this transition, so they cannot land after the count is read.
+        [active] (when (:events state) (swap-vals! image/active (constantly nil)))
+        nested-probe-refusals (get active :nested-probe-refusals 0)
         receipt (cond-> {:run-id run-id :started started :finished (str (Instant/now))
                          :wall-ms (/ (- (System/nanoTime) nano) 1e6)
                          :trigger trigger :auto-followup? auto-followup?
