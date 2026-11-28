@@ -240,7 +240,10 @@
     (let [channel (FileChannel/open (.toPath (io/file dir "LOCK"))
                                     (into-array StandardOpenOption [StandardOpenOption/CREATE StandardOpenOption/WRITE]))]
       (try
-        (if-let [lock (try (.tryLock channel) (catch OverlappingFileLockException _ nil))]
+        (if-let [lock (try (.tryLock channel)
+                           (catch OverlappingFileLockException e
+                             (throw (ex-info "This JVM already owns the receipt directory lock"
+                                             {:reason :protocol-error} e))))]
           {:channel channel :lock lock :released? (atom false)}
           (throw (ex-info "Another run owns this image" {:reason :protocol-error})))
         (catch Throwable t

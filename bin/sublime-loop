@@ -375,9 +375,8 @@ def render_failures(receipt):
         out.append('test-focus: %s -- %s tests, %s fail, %s error' % (
             receipt.get('status', '').upper(), counts.get('tests'), counts.get('fail'), counts.get('error')))
     # INTENT: LOOP-NESTED-PROBE-022
-    if receipt.get('stage') == 'nested-probe':
-        out.append('these tests start their own Kaocha run; only the cold gate gives a verdict: '
-                   'clojure -J-Xms64m -J-Xmx512m -M:test')
+    if receipt.get('stage') == 'nested-probe' and receipt.get('error'):
+        out.append(receipt['error'])
     elif receipt.get('error') and not failures:
         stage = ' at stage ' + receipt['stage'] if receipt.get('stage') else ''
         out.append('test-focus: %s%s: %s' % (receipt.get('status', '').upper(), stage,
@@ -1174,7 +1173,8 @@ class Loop:
             receipt['status'] = 'fail'
         # INTENT: LOOP-NESTED-PROBE-022
         # The outer run completed and released the lease. Only the verdict is unknown.
-        nested_probe = receipt.get('status') == 'unknown' and receipt.get('stage') == 'nested-probe'
+        nested_probe = (receipt.get('status') == 'unknown' and receipt.get('stage') == 'nested-probe'
+                        and not receipt.get('reload-failure'))
         terminal = (nested_probe
                     or (receipt.get('status') in ('pass', 'fail') and receipt.get('counts') is not None)
                     or (receipt.get('status') == 'fail' and receipt.get('stage') == 'focus')
@@ -1258,8 +1258,10 @@ class Loop:
         complete = len(outcomes) == n
         verdict = repeat_verdict(tally, statuses) if complete else 'incomplete'
         last = receipts[-1]
-        base = last if last.get('stage') == 'nested-probe' else next(
-            (r for r in receipts if r.get('status') != 'pass'), last)
+        if terminal and last.get('status') == 'unknown' and last.get('stage') == 'nested-probe':
+            base = last
+        else:
+            base = next((r for r in receipts if r.get('status') != 'pass'), last)
         receipt = dict(base)
         if complete:
             receipt['status'] = 'stale' if changed else ('pass' if verdict == 'stable-pass' else 'fail')

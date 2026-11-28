@@ -90,7 +90,9 @@
         (is (not (.isLocked image/run-lock)))
         (is (not-any? #(= "RUN-DONE" (first %))
                       (mapcat records (filter #(.endsWith (.getName %) ".events") (file-seq (io/file dir))))))
-        (is (map? @(future (run! cfg))) "A different nREPL thread can acquire the next lease")
+        (is (map? @(future (try (run! cfg)
+                                (finally (emergency-cleanup! dir)))))
+            "A different nREPL thread can acquire the next lease")
         (finally (emergency-cleanup! dir))))))
 
 ;; INTENT-TEST: AGENT-LEASE-014
@@ -208,35 +210,49 @@
 
 ;; INTENT-TEST: LOOP-NESTED-PROBE-022
 (deftest a-probe-inside-a-probe-is-refused-as-nested
-  (let [outer (outer-fixture)
-        inner (assoc (inner-fixture) ::receipt/dir (::receipt/dir outer))
-        answer (atom nil)
-        result (binding [*outer-fixture-body*
-                         #(do (reset! answer (probe/run '[inner-probe-test] inner)) true)]
-                 (probe-run '[outer-probe-test] outer))
-        refusal @answer
-        next-run (probe-run '[inner-probe-test] inner)]
-    (is (= :nested-probe (:reason refusal)))
-    (is (= :nested-probe (:reason (ex-data (:error refusal)))))
-    (is (= 2 (:exit refusal)))
-    (is (= 1 (:nested-probe-refusals (candidate/read-edn (:path result)))))
-    (is (= 0 (:exit next-run)))
-    (is (not (contains? (candidate/read-edn (:path next-run)) :nested-probe-refusals)))))
+  (doseq [async? [false true]]
+    (let [outer (outer-fixture)
+          inner (assoc (inner-fixture) ::receipt/dir (::receipt/dir outer))
+          answer (atom nil)
+          run-inner #(probe/run '[inner-probe-test] inner)
+          result (binding [*outer-fixture-body*
+                           #(do (reset! answer
+                                        (if async?
+                                          (let [pending (future (run-inner))]
+                                            (try (deref pending 5000 :timeout)
+                                                 (finally (future-cancel pending))))
+                                          (run-inner)))
+                                true)]
+                   (probe-run '[outer-probe-test] outer))
+          refusal @answer
+          next-run (probe-run '[inner-probe-test] inner)]
+      (is (= :nested-probe (:reason refusal)) (str "async? " async?))
+      (is (= :nested-probe (:reason (ex-data (:error refusal)))))
+      (is (= 2 (:exit refusal)))
+      (is (= 1 (:nested-probe-refusals (candidate/read-edn (:path result)))))
+      (is (= 0 (:exit next-run)))
+      (is (not (contains? (candidate/read-edn (:path next-run)) :nested-probe-refusals))))))
 
 ;; INTENT-TEST: LOOP-NESTED-PROBE-022
 (deftest warm-check-projects-nested-probe-refusals
   (let [outer (outer-fixture) inner (inner-fixture)
         run probe/run
+        retained-lease? (atom false)
         refusal (atom nil)
         result (atom nil)]
     (with-out-str
       (binding [clojure.test/*test-out* *out* clojure.test/*report-counters* nil
-                *outer-fixture-body* #(do (emergency-cleanup! (::receipt/dir inner))
-                                         (reset! refusal (run! (assoc inner ::receipt/agent? true)))
-                                         false)]
+                *outer-fixture-body* #(let [active @image/active]
+                                        (emergency-cleanup! (::receipt/dir inner))
+                                        (reset! retained-lease?
+                                                (and (some? active) (identical? active @image/active)
+                                                     (.isHeldByCurrentThread image/run-lock)))
+                                        (reset! refusal (run! (assoc inner ::receipt/agent? true)))
+                                        false)]
         (with-redefs [probe/run (fn [targets opts] (run targets (merge opts outer)))]
           (reset! result (runner/check! ["outer-probe-test"] {:reload false})))))
     (let [r @result]
+      (is @retained-lease? "The test cleanup leaves the outer image and lease intact")
       (is (= :nested-probe (:reason (ex-data @refusal))))
       (is (= "unknown" (:status r)))
       (is (= "nested-probe" (:stage r)))
