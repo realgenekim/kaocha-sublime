@@ -600,7 +600,7 @@ class BootBudgetTest(Workspace):
 
         def load():
             sample = per_core(now) if callable(per_core) else per_core
-            return {'load_1m': sample * 8, 'cpus': 8, 'per_core': sample}
+            return {'load_1m': None if sample is None else sample * 8, 'cpus': 8, 'per_core': sample}
 
         def sleep(seconds):
             nonlocal now
@@ -719,6 +719,20 @@ class BootBudgetTest(Workspace):
         self.assertEqual({'seconds': 360, 'per_core_start': 0.0, 'per_core_end': 0.0,
                           'load_1m_end': 0.0}, receipt['boot_budget'])
         killpg.assert_called_once_with(123, cli.signal.SIGTERM)
+
+    # INTENT-TEST: LOOP-BOOT-BUDGET-021
+    def test_unavailable_load_at_spawn_or_during_boot_gives_a_busy_budget(self):
+        for load, start, end, load_end in (
+            (lambda now: None if now == 0 else 0.0, None, 0.0, 0.0),
+            (lambda now: None if now >= 30 else 0.0, 0.0, None, None),
+        ):
+            with self.subTest(per_core_start=start):
+                receipt, code, now, killpg = self.boot_with_load(load)
+                self.assertEqual(('unknown', 2, 'timeout'), (receipt['status'], code, receipt['cause']))
+                self.assertAlmostEqual(180, now)
+                self.assertEqual({'seconds': 180, 'per_core_start': start, 'per_core_end': end,
+                                  'load_1m_end': load_end}, receipt['boot_budget'])
+                killpg.assert_called_once_with(123, cli.signal.SIGTERM)
 
     # INTENT-TEST: LOOP-BOOT-BUDGET-021
     def test_the_lock_wait_outlasts_a_long_boot(self):

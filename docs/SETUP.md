@@ -462,7 +462,9 @@ most 3 attempts.
 ## 10. Troubleshooting
 
 - **`runner busy for 480 seconds`** — another command holds `.dev-loop/lock` for this
-  root. Wait for it to finish. Do not delete the lock while a check runs.
+  root. A queued command can wait up to eight minutes for the lock, including the
+  longest startup allowance plus 30 seconds. Wait for the owner to finish and leave
+  the lock in place.
 - **`test process tainted`** — `sublime-loop --root R down`, then start again.
   `test-focus` does this automatically.
 - **`runner or dependencies changed`** — what `deps.edn`/`tests.edn` say about the runner,
