@@ -15,7 +15,6 @@
   - `(write-json value)` -> JSON string (the CLI's transport receipt encoder)
   - `-main` writes `.dev-loop/session.json` atomically once nREPL listens."
   (:require
-   [clojure.data.json :as json]
    [clojure.edn :as edn]
    [clojure.java.io :as io]
    [clojure.main :as main]
@@ -91,24 +90,22 @@
       (and (pos? ttl-ms) (>= (- now last-activity) ttl-ms)) :idle-ttl)))
 
 (defn- monotonic-ms [] (.toMillis TimeUnit/NANOSECONDS (System/nanoTime)))
-(defn- own-session? [session]
-  (and (:generation identity-data)
+(defn- own-session? [session generation]
+  ;; Both session writers emit the root, PID and generation first, in that order.
+  (and generation
        (.isFile ^java.io.File session)
-       (= (:generation identity-data) (:generation (json/read-str (slurp session) :key-fn keyword)))))
+       (= (write-json generation)
+          (second (re-find #"^\{\s*\"root\"\s*:\s*\"(?:[^\"\\]|\\.)*\"\s*,\s*\"pid\"\s*:\s*\d+\s*,\s*\"generation\"\s*:\s*(\"(?:[^\"\\]|\\.)*\")\s*[,}]"
+                           (slurp session))))))
 
 (defn- touch-activity! []
   (when-let [session (:session @lifetime)]
     (swap! lifetime assoc :last-activity (monotonic-ms))
     (try
-      (when (own-session? session)
+      (when (own-session? session (:generation identity-data))
         (Files/setLastModifiedTime (.toPath ^java.io.File session) (FileTime/from (Instant/now))))
-      (catch Exception _))))
-
-(defn attest! []
-  (locking runner-lock
-    (when-not (:exiting? @lifetime)
-      (touch-activity!))
-    identity-data))
+      (catch Exception e
+        (.println System/err (str "DEV_LOOP_ACTIVITY could not update state: " (.getMessage e)))))))
 
 (defn- with-check-activity [run]
   (locking runner-lock
@@ -120,43 +117,49 @@
 (defn watchdog-tick! [activity clock root-exists? ttl-ms exit-fn]
   (locking runner-lock
     (let [now (clock)
-          last-activity (:last-activity @activity)
-          reason (lifetime-verdict {:now now :last-activity last-activity :busy? false
-                                    :root-exists? (root-exists?) :ttl-ms ttl-ms})]
-      (when reason
+          {:keys [last-activity root-missing?]} @activity
+          present? (root-exists?)]
+      (swap! activity assoc :root-missing? (not present?))
+      (when-let [reason (lifetime-verdict {:now now :last-activity last-activity :busy? false
+                                         :root-exists? (or present? (not root-missing?)) :ttl-ms ttl-ms})]
         (exit-fn {:reason reason :idle_s (/ (- now last-activity) 1000.0)})))))
+
+(defn- move-state! [from to]
+  (Files/move (.toPath ^java.io.File from) (.toPath ^java.io.File to)
+              (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
+
+(defn- watchdog-step! [dir generation activity clock root-exists? ttl-ms channel shutdown!]
+  (when-let [[lock exit] (watchdog-tick! activity clock root-exists? ttl-ms
+                                        (fn [exit]
+                                          (when-let [lock (.tryLock ^java.nio.channels.FileChannel channel)]
+                                            (swap! activity assoc :exiting? true)
+                                            [lock exit])))]
+    (with-open [_ lock]
+      (println "DEV_LOOP_EXIT" (write-json exit))
+      (try
+        (let [session (io/file dir "session.json")]
+          (when (own-session? session generation)
+            (let [temp (io/file dir "exit.tmp")]
+              (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation generation)))
+              (move-state! temp (io/file dir "exit.json")))
+            (move-state! session (io/file dir "session.exited.json"))))
+        (finally (shutdown!))))))
 
 (defn- start-watchdog! [server]
   (let [dir (io/file (:root identity-data) ".dev-loop")
         ttl-ms (.toMillis TimeUnit/MINUTES (Long/parseLong (System/getProperty "dev.loop.idle-minutes" "60")))
-        session (io/file dir "session.json")
         channel (.getChannel (RandomAccessFile. (io/file dir "lock") "rw"))]
-    (reset! lifetime {:session session :last-activity (monotonic-ms)})
+    (reset! lifetime {:session (io/file dir "session.json") :last-activity (monotonic-ms)})
     (doto (Thread.
            (fn []
-             (loop []
+             (while true
                (Thread/sleep 30000)
-               (if-let [[lock exit]
-                        (watchdog-tick!
-                         lifetime monotonic-ms #(.isDirectory (.getParentFile dir)) ttl-ms
-                         (fn [exit]
-                           (when-let [lock (.tryLock channel)]
-                             (swap! lifetime assoc :exiting? true)
-                             [lock exit])))]
-                 (with-open [_ lock]
-                   (println "DEV_LOOP_EXIT" (write-json exit))
-                   (try
-                     (when (.isDirectory ^java.io.File dir)
-                       (let [temp (io/file dir (str "exit-" (:generation identity-data) ".tmp"))]
-                         (spit temp (write-json (assoc exit :at (str (Instant/now)) :generation (:generation identity-data))))
-                         (Files/move (.toPath temp) (.toPath (io/file dir "exit.json"))
-                                     (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING])))
-                       (when (own-session? session)
-                         (Files/deleteIfExists (.toPath session))))
-                     (catch Exception e
-                       (println "DEV_LOOP_EXIT could not update state:" (.getMessage e))))
-                   (try (nrepl/stop-server server) (finally (System/exit 0))))
-                 (recur))))
+               (try
+                 (watchdog-step! dir (:generation identity-data) lifetime monotonic-ms
+                                 #(.isDirectory (.getParentFile dir)) ttl-ms channel
+                                 #(try (nrepl/stop-server server) (finally (System/exit 0))))
+                 (catch Exception e
+                   (println "DEV_LOOP_WATCHDOG" (.getMessage e))))))
            "kaocha-sublime-watchdog")
       (.setDaemon true)
       (.start))))

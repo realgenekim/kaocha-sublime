@@ -38,8 +38,7 @@ DEFAULT_IDLE_MINUTES = 60
 LIBRARY_ALIAS = ':kaocha-sublime/library'
 # What kaocha-sublime.runner needs beyond the library's own deps.edn (Clojure, Kaocha).
 # Pinned here, in a fingerprinted file, so a version change forces a JVM restart.
-RUNNER_DEPS = (('nrepl/nrepl', '1.3.1'), ('org.clojure/tools.namespace', '1.5.0'),
-               ('org.clojure/data.json', '2.5.1'))
+RUNNER_DEPS = (('nrepl/nrepl', '1.3.1'), ('org.clojure/tools.namespace', '1.5.0'))
 
 
 # ---------------------------------------------------------------- launch command
@@ -55,6 +54,8 @@ def library_sdeps(library=LIBRARY):
 
 
 def runner_command(root, aliases, generation, library=LIBRARY, *, idle_minutes=DEFAULT_IDLE_MINUTES):
+    if not 0 <= idle_minutes < 2**63:
+        raise ValueError('--idle-minutes must be within the nonnegative JVM long range')
     return ['clojure', '-Sdeps', library_sdeps(library), '-J-Xms64m', '-J-Xmx512m',
             '-J' + GENERATION_PROP + generation, '-J' + ROOT_PROP + str(root),
             '-J' + IDLE_PROP + str(idle_minutes), '-M' + aliases + LIBRARY_ALIAS]
@@ -588,14 +589,12 @@ def probe_process(pid):
 
 def session_owner():
     pid = os.getppid()
-    owner = {'pid': pid, 'start': None, 'zmx_session': os.environ.get('ZMX_SESSION'), 'tty': None}
-    with suppress(OSError):
-        result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart=,tty='],
-                                capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
-        if result.returncode == 0 and result.stdout.strip():
-            owner['start'], tty = result.stdout.strip().rsplit(None, 1)
-            owner['tty'] = tty if tty not in ('?', '??') else None
-    return owner
+    with suppress(OSError, ValueError, subprocess.CalledProcessError):
+        output = subprocess.check_output(['ps', '-p', str(pid), '-o', 'lstart=,tty='], text=True,
+                                         env=dict(os.environ, LC_ALL='C'), stderr=subprocess.DEVNULL)
+        start, tty = output.strip().rsplit(None, 1)
+        return {'pid': pid, 'start': start, 'zmx_session': os.environ.get('ZMX_SESSION'),
+                'tty': tty if tty not in ('?', '??') else None}
 
 
 def port_listeners(port):
@@ -916,7 +915,7 @@ def read_transport(path, request_id):
 
 
 class Loop:
-    def __init__(self, root, aliases, env, explicit_aliases=False):
+    def __init__(self, root, aliases, env, explicit_aliases=False, *, idle_minutes=DEFAULT_IDLE_MINUTES):
         self.load = load_per_core
         self.clock = time.monotonic
         self.sleep = time.sleep
@@ -924,6 +923,7 @@ class Loop:
         self.aliases = aliases
         self.explicit_aliases = explicit_aliases
         self.env = env
+        self.idle_minutes = idle_minutes
         self.run = root / '.dev-loop'
         self.session_path = self.run / 'session.json'
         self.taint = self.run / 'tainted'
@@ -985,8 +985,7 @@ class Loop:
                 break
             t0 = time.monotonic()
             try:
-                actual = self.evaluate(session, f"(if-let [attest (resolve '{RUNNER_NS}/attest!)] "
-                                       f"(attest) {RUNNER_NS}/identity-data)",
+                actual = self.evaluate(session, RUNNER_NS + '/identity-data',
                                        timeout=budget['timeout_s'], margin=budget['client_margin_s'])
                 break
             except NoReceipt as exc:
@@ -1067,7 +1066,15 @@ class Loop:
                                str(session.get('aliases')) + ' -> ' + self.aliases +
                                '); run sublime-loop down then up')
 
-    def boot(self, idle_minutes=DEFAULT_IDLE_MINUTES):
+    def read_previous_exit(self):
+        with suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+            previous = json.loads((self.run / 'exit.json').read_text())
+            retired = json.loads((self.run / 'session.exited.json').read_text())
+            generation = previous['generation']
+            if generation == retired['generation'] == str(uuid.UUID(generation)):
+                return previous
+
+    def boot(self):
         session, stale = self.load_session()
         if session is not None:
             if self.taint.exists():
@@ -1080,7 +1087,9 @@ class Loop:
         env = dict(os.environ, DEV_LOOP_GENERATION=generation)
         env.update(self.env)
         jvm_commit = runner_version()['commit']
-        command = runner_command(self.root, self.aliases, generation, idle_minutes=idle_minutes)
+        command = runner_command(self.root, self.aliases, generation, idle_minutes=self.idle_minutes)
+        if self.previous_exit:
+            (self.run / 'exit.json').replace(self.run / f"exit-{self.previous_exit['generation']}.json")
         owner = session_owner()
         log_path = self.run / 'boot.log'
         with log_path.open('w') as log:
@@ -1142,7 +1151,7 @@ class Loop:
 
     def command(self, command, names, options=None):
         if command == 'up':
-            session, stale = self.boot(idle_minutes=(options or {}).get('idle_minutes', DEFAULT_IDLE_MINUTES))
+            session, stale = self.boot()
             self.jvm_commit = session.get('jvm_commit')
             receipt = dict(session, status='ready')
             if stale:
@@ -1327,10 +1336,7 @@ def parse(argv):
     if any(arg in ('--help', '-h') for arg in argv):
         parser.print_help()
         parser.exit(0)
-    args = parser.parse_args(argv)
-    if not 0 <= args.idle_minutes < 2**63:
-        parser.error("--idle-minutes must be a nonnegative whole number within the JVM long range")
-    return args
+    return parser.parse_args(argv)
 
 
 def check_options(args):
@@ -1363,7 +1369,7 @@ def main(argv=None):
         if not sep or not key:
             raise RuntimeError('--env expects KEY=VALUE: ' + item)
         env[key] = value.replace('{state_dir}', str(root / '.dev-loop'))
-    loop = Loop(root, aliases, env, explicit)
+    loop = Loop(root, aliases, env, explicit, idle_minutes=args.idle_minutes)
     loop.run.mkdir(exist_ok=True)
     start = time.monotonic()
     with (loop.run / 'lock').open('a') as lock:
@@ -1374,6 +1380,7 @@ def main(argv=None):
                 break
             except (BlockingIOError, PermissionError):
                 if time.monotonic() - start > LOCK_WAIT_S:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                     raise RuntimeError(f'runner busy for {LOCK_WAIT_S} seconds; existing owner retains the lock')
                 time.sleep(.05)
         queue_s = time.monotonic() - start
@@ -1382,14 +1389,9 @@ def main(argv=None):
         if load is not None:
             loop.run_budget = run_budget(load['per_core'], args.timeout)
         try:
-            if args.command in ('up', 'status'):
-                with suppress(OSError, ValueError):
-                    previous = json.loads((loop.run / 'exit.json').read_text())
-                    loop.previous_exit = previous if isinstance(previous, dict) else None
-            options = check_options(args)
-            if args.command == 'up':
-                options['idle_minutes'] = args.idle_minutes
-            receipt = loop.command(args.command, names, options)
+            if args.command in ('up', 'status') and not loop.session_path.exists():
+                loop.previous_exit = loop.read_previous_exit()
+            receipt = loop.command(args.command, names, check_options(args))
         except Unverified as exc:
             receipt = {'status': 'unverified', 'error': str(exc), 'evidence': exc.evidence,
                        'pid': exc.evidence.get('pid'), 'port': exc.evidence.get('port'),
@@ -1408,7 +1410,7 @@ def main(argv=None):
             receipt = {'status': 'unknown', 'error': str(exc)}
             if isinstance(exc, NoReceipt) and getattr(exc, 'run_budget', None) is not None:
                 receipt['run_budget'] = dict(exc.run_budget)
-        if loop.previous_exit is not None:
+        if loop.previous_exit and not loop.session_path.exists():
             receipt['previous_exit'] = loop.previous_exit
         if load is not None:
             # INTENT: LOOP-RECEIPT-LOAD-SLOWEST-006
