@@ -22,6 +22,8 @@ Known limits:
 - Root-level files like `build.clj` count only if a scan dir covers them (defaults: `src`, `test`, `dev`, `bb-src`).
 - Sparse checkouts still count indexed blobs, including files absent from the worktree.
 
+This repository adopts its own ratchets (`quality/`, `test/kaocha_sublime/ratchets_test.clj`) as the reference example of the steps below.
+
 1. Add a `deps.edn` alias, replacing `<sha>`:
    ```clojure
    :ratchets {:extra-deps {io.github.realgenekim/kaocha-sublime-ratchet
